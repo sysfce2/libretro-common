@@ -73,7 +73,8 @@
  * 4:4:4, and luma and chroma at different depths; SP/SI switching
  * slices; FMO/ASO
  * and redundant pictures; field-coded B and CABAC pictures and
- * field-coded macroblock pairs; encoding.  Out-of-scope streams are
+ * field-coded macroblock pairs. Constrained Baseline encoding lives
+ * in rh264_encode.c. Out-of-scope streams are
  * refused at the parameter-set or slice level rather than decoded
  * wrongly. */
 #include <formats/rh264.h>
@@ -9600,7 +9601,7 @@ static int rh264_video_decode_inter(rh264_video *v, const uint8_t *nal, size_t l
    rh264_bits_init(&b, rbsp, rl);
    if (v->vlc_ready) b.vlc = &v->vlc;
    if (!rh264_parse_slice_header_adv(&b, nut, nri, &v->sps, &v->pps, sh))
-   { if (sh->switching) v->cur->saw_switching = 1; return -1; }   /* unsupported slice type (e.g. B) */
+   { if (sh->switching) v->cur->saw_switching = 1; return -1; }   /* switching slice type */
    if (sh->slice_type != RH264_SLICE_P && sh->slice_type != RH264_SLICE_SP
          && sh->slice_type != RH264_SLICE_B
          && sh->slice_type != RH264_SLICE_I)
@@ -10363,6 +10364,7 @@ typedef struct rh264_hw
    size_t bs_len, bs_cap;
    uint32_t offs[RH264_MAX_SLICES];
    unsigned nslices;
+   int ref_list_modifications;
    uint64_t pic_tag, shown_tag;
    int pic_open, skip, slot;
    int frame_num, idr_pic_id, idr, ref, intra;
@@ -10720,6 +10722,7 @@ static int rh264_hw_finish(rh264_video *v, int *got_pic)
    pic.num_slices    = hw->nslices;
    pic.slot          = hw->slot;
    pic.frame_num     = hw->frame_num;
+   pic.ref_list_modifications = hw->ref_list_modifications;
    pic.idr_pic_id    = hw->idr_pic_id;
    pic.poc[0]        = hw->poc[0];
    pic.poc[1]        = hw->poc[1];
@@ -10858,6 +10861,7 @@ static int rh264_hw_slice(rh264_video *v, const uint8_t *nal, size_t len,
          return -1;
       hw->bs_len   = 0;
       hw->nslices  = 0;
+      hw->ref_list_modifications = 0;
       hw->pic_tag  = v->tag;
       hw->pic_open = 1;
    }
@@ -10868,6 +10872,7 @@ static int rh264_hw_slice(rh264_video *v, const uint8_t *nal, size_t len,
    else if (sh->slice_type != RH264_SLICE_I)
       hw->intra = 0;
 
+   hw->ref_list_modifications |= sh->nmod != 0 || sh->nmod1 != 0;
    if (hw->nslices >= RH264_MAX_SLICES)
       return -1;
    need = hw->bs_len + 3 + len;
@@ -10891,8 +10896,8 @@ static int rh264_hw_slice(rh264_video *v, const uint8_t *nal, size_t len,
    return 0;
 }
 
-/* A parameter set on a stream on the backend: the same geometry or
- * the stream is given up. */
+/* Active prediction chains keep their geometry; a reset seek may open
+ * a session for a different in-band sequence. */
 static int rh264_hw_take_ps(rh264_video *v, const uint8_t *nal, size_t len)
 {
    rh264_hw *hw = v->hw;
@@ -10910,7 +10915,27 @@ static int rh264_hw_take_ps(rh264_video *v, const uint8_t *nal, size_t len)
          || sps.max_num_ref_frames != hw->sps.max_num_ref_frames
          || sps.width  != hw->sps.width  || sps.height != hw->sps.height
          || sps.crop_x != hw->sps.crop_x || sps.crop_y != hw->sps.crop_y)
-      return -1;
+   {
+      /* A seek starts with an empty prediction/output chain. In-band
+       * parameter sets may describe a different section than avcC. Open
+       * its session before retiring the old one; outstanding exported
+       * frames keep their backend owner through their existing leases. */
+      if (v->dpb_len || hw->out_len || hw->pic_open || hw->have_shown)
+         return -1;
+      v->hw = NULL;
+      if (!rh264_video_set_hw(v, 1))
+      {
+         v->hw = hw;
+         return -1;
+      }
+      {
+         rh264_hw *replacement = v->hw;
+         v->hw = hw;
+         rh264_hw_free(v);
+         v->hw = replacement;
+      }
+      return 0;
+   }
    if (     memcmp(&sps, &hw->sps, sizeof(sps))
          || memcmp(&pps, &hw->pps, sizeof(pps)))
    {
@@ -11371,6 +11396,21 @@ int rh264_video_bit_depth(const rh264_video *v)
    if (!v) return 0;
    f = (v->out_show >= 0) ? &v->out[v->out_show] : &v->cur->f;
    return f->bd ? f->bd : 8;
+}
+
+void *rh264_video_retain_planes(const rh264_video *v)
+{
+   const rh264_frame *f;
+   if (!v || v->hw || v->out_show < 0) return NULL;
+   f = &v->out[v->out_show];
+   if (!f->planes || f->field) return NULL;
+   retro_atomic_fetch_add_int(&rh264_block_of(f->planes)->refs, 1);
+   return f->planes;
+}
+
+void rh264_video_release_planes(void *owner)
+{
+   rh264_block_release(owner);
 }
 
 const uint8_t *rh264_video_plane(const rh264_video *v, int plane,

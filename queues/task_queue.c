@@ -725,11 +725,18 @@ static void retro_task_regular_reset(void)
 static bool retro_task_regular_init(void) { return true; }
 static void retro_task_regular_deinit(void) { }
 
+/* Findable until its callback runs, as on the threaded runners. */
 static bool retro_task_regular_find(retro_task_finder_t func, void *user_data)
 {
    retro_task_t *task = tasks_running.front;
 
    for (; task; task = task->next)
+   {
+      if (func(task, user_data))
+         return true;
+   }
+
+   for (task = tasks_finished.front; task; task = task->next)
    {
       if (func(task, user_data))
          return true;
@@ -2662,6 +2669,8 @@ static void retro_task_threaded_settle(retro_task_t *task)
       task->when   = cpu_features_get_time_usec() + task->park;
       task->parked = true;
    }
+   else if (task->when) /* its handler's own start time */
+      retro_atomic_fetch_add_int(&tasks_scheduled_count, 1);
    task->park = 0;
    task_place(task);
 }
@@ -2733,6 +2742,12 @@ static void retro_task_threaded_run_main(void)
             task->when   = cpu_features_get_time_usec() + task->park;
             task->parked = true;
             task->park   = 0;
+            task_timed_insert(&task_main_timed, task);
+         }
+         else if (task->when)
+         {
+            task->park = 0;
+            retro_atomic_fetch_add_int(&tasks_scheduled_count, 1);
             task_timed_insert(&task_main_timed, task);
          }
          else

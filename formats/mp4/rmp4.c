@@ -12,16 +12,21 @@
  * the stts/ctts/stss/stsz/stsc/stco|co64 tables to place every sample)
  * - as well as fragmented files (moof/traf/trun with trex defaults),
  * streaming the samples out in file order either way.  Recognised
- * codecs: H.264, VP8, VP9, AAC, Vorbis and Opus.
+ * codecs: H.264, H.265, VP8, VP9, AV1, AC-3, AAC, Vorbis and Opus.
  *
  * The whole input is supplied up front and borrowed, not copied;
  * returned packet pointers alias into it.  Opus setup data is the one
  * exception: the dOps payload is repacked into an OpusHead held by the
  * demuxer (see rmp4.h).
  *
- * What it does not implement: seeking (delivery is file order only),
- * edit lists (elst is ignored, so encoder-delay trimming is the
- * caller's concern), encrypted streams, and muxing.
+ * Edit lists expose an optional leading empty edit and one unity-rate
+ * media edit for startup delay, trim and play length; callers apply them.
+ *
+ * What it does not implement: general edit timelines or non-unity edit
+ * rates, encrypted streams or a timestamp-to-sample seek operation.
+ * Playback seeks are implemented by rmp4_video.c and audio_transfer.c
+ * using the timing tables and rmp4_select_track_sample. Samples are
+ * delivered in file order. MP4 writing lives in rmp4_mux.c.
  *
  * SPDX-License-Identifier: MIT  (RetroArch libretro-common)
  */
@@ -716,7 +721,6 @@ static int rmp4_build_samples(rmp4_itrack *t, const rmp4_stbl *s,
    }
    if (s->ctts && s->ctts_size >= 8)
    {
-      uint32_t version = s->ctts[0];
       uint32_t n_ent   = rmp4_be32(s->ctts + 4);
       uint32_t e, idx  = 0;
       if (s->ctts_size >= 8 + (uint64_t)n_ent * 8)
@@ -725,8 +729,12 @@ static int rmp4_build_samples(rmp4_itrack *t, const rmp4_stbl *s,
          {
             uint32_t sc  = rmp4_be32(s->ctts + 8 + e * 8);
             uint32_t off = rmp4_be32(s->ctts + 8 + e * 8 + 4);
-            int64_t  soff = (version == 0)
-                  ? (int64_t)off : (int64_t)(int32_t)off;
+            /* Legacy muxers also write negative offsets in version 0.
+             * Treat the high bit as a sign, as established MOV players
+             * do: interpreting -1 as UINT32_MAX destroys presentation
+             * order and makes a nearby seek decode a large GOP prefix. */
+            int64_t soff = off & 0x80000000U
+                  ? (int64_t)off - ((int64_t)UINT32_MAX + 1) : (int64_t)off;
             while (sc-- && idx < count)
                t->pts[idx++] += soff;
          }

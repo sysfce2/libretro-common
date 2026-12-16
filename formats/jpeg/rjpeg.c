@@ -27,8 +27,11 @@
  * CMYK/YCCK with all common chroma subsamplings, restart markers, and
  * BGRA/RGBA output with SIMD IDCT, upsampling and colour conversion.
  *
+ * An ICC profile in APP2 (matrix/TRC, RGB or grey) takes the output to
+ * sRGB, a row at a time as it is made.
  * What it does not implement: arithmetic entropy coding, hierarchical
- * and lossless JPEG modes, 12-bit precision, and encoding.
+ * and lossless JPEG modes or 12-bit precision. Baseline encoding lives
+ * in rjpeg_encode.c.
  *
  * Originally derived from stb_image's JPEG sources and since reworked
  * for RetroArch: the decoder is driven incrementally (rjpeg_process_image
@@ -61,7 +64,12 @@
 #include <retro_inline.h>
 #include <boolean.h>
 #include <formats/image.h>
+#include <formats/image_cms.h>
 #include <formats/rjpeg.h>
+
+/* APP2 chunks of an ICC profile kept: a megabyte, far past any
+ * matrix/TRC profile */
+#define RJPEG_ICC_CHUNKS 16
 #include <features/features_cpu.h>
 
 /* Header-parse modes for rjpeg_decode_jpeg_header: SCAN_LOAD parses and
@@ -188,6 +196,12 @@ struct rjpeg
    uint8_t                *row_buf;
    size_t                  row_buf_size;
    struct rjpeg_jpeg_s    *kept_j;
+   /* rows was set by rjpeg_set_rows (a declined size makes the image
+    * instead of failing); its size() has been asked, and the answer
+    * the rows got, kept for every later ask */
+   bool                    rows_soft;
+   bool                    rows_sized;
+   bool                    rows_ok;
 };
 
 /* Entropy bit-buffer width.
@@ -299,6 +313,12 @@ struct rjpeg_jpeg_s
    /* A JFIF APP0 segment was seen: its colour space is YCbCr whatever
     * else the file says. */
    int      jfif;
+   /* APP2 ICC_PROFILE chunks where they lie in the file, by sequence
+    * number, of icc_count; and the transform made from them */
+   const uint8_t *icc_at[RJPEG_ICC_CHUNKS];
+   uint16_t       icc_len[RJPEG_ICC_CHUNKS];
+   unsigned       icc_count;
+   image_cms_t   *cms;
    /* Three components holding R, G and B rather than Y, Cb and Cr -
     * decided once the markers are in (rjpeg_is_rgb), as libjpeg does:
     * JFIF means YCbCr; else Adobe's transform 0 means RGB; else the
@@ -742,6 +762,20 @@ handle_ff:
                /* Need more bytes — loop back to top */
                continue;
             }
+            else if (s->img_buffer_end < s->img_buffer_true_end)
+            {
+               /* The 0xFF is the last resident byte and the one that
+                * says what it is has not arrived.  Calling it the end
+                * would set nomore and pad zeros - irreversible, and
+                * the row would then complete on fabricated bits and be
+                * kept.  Give the 0xFF back and stall like any other
+                * refill at the frontier; the row is retried once fed. */
+               s->img_buffer--;
+               j->hit_wall = 1;
+               while (j->code_bits <= fill)
+                  j->code_bits += 8;
+               return;
+            }
             else
             {
                /* EOF right after 0xFF — treat as end */
@@ -775,7 +809,20 @@ handle_ff:
          b = RJPEG_GET8(s);
          if (b == 0xFF)
          {
-            int c = RJPEG_GET8(s);
+            int c;
+            /* Same as above: an 0xFF as the last resident byte must not
+             * be read as stuffing (GET8 gives 0 at the frontier, which
+             * would leave the real 0x00 to be read as data next time). */
+            if (     s->img_buffer     >= s->img_buffer_end
+                  && s->img_buffer_end <  s->img_buffer_true_end)
+            {
+               s->img_buffer--;
+               j->hit_wall = 1;
+               while (j->code_bits <= fill)
+                  j->code_bits += 8;
+               return;
+            }
+            c = RJPEG_GET8(s);
             if (c != 0)
             {
                j->marker = (unsigned char)c;
@@ -2720,6 +2767,22 @@ static int rjpeg_process_marker(rjpeg_jpeg *z, int m)
             && z->img_buffer[3] == 'F'
             && z->img_buffer[4] == 0)
          z->jfif = 1;
+      /* ICC_PROFILE\0, sequence number, count, then the chunk: noted
+       * where it lies when all of it is here */
+      if (     m == JPEG_MARKER_APP2
+            && n > 14
+            && z->img_buffer_end - z->img_buffer >= n
+            && !memcmp(z->img_buffer, "ICC_PROFILE", 12))
+      {
+         unsigned seq = z->img_buffer[12], cnt = z->img_buffer[13];
+         if (     seq >= 1 && seq <= cnt && cnt <= RJPEG_ICC_CHUNKS
+               && (!z->icc_count || z->icc_count == cnt))
+         {
+            z->icc_count        = cnt;
+            z->icc_at[seq - 1]  = z->img_buffer + 14;
+            z->icc_len[seq - 1] = (uint16_t)(n - 14);
+         }
+      }
 
       if (z->img_buffer + n > z->img_buffer_end)
          z->img_buffer = z->img_buffer_end;
@@ -2984,6 +3047,16 @@ static int rjpeg_process_frame_header(rjpeg_jpeg *z, int scan)
       if (max_pixels / s->img_x / s->img_n < s->img_y)
          return 0;
    }
+
+   /* One component: its scans are non-interleaved whatever it says,
+    * one block an MCU in the component's own raster of blocks, and
+    * there is nothing for its sampling to be relative to - a 2x2
+    * grayscale plane is the same plane as a 1x1 one, block for block.
+    * Read it as 1x1 (as libjpeg does), so it takes the 1x1 grayscale
+    * paths: the row driver and the row-at-a-time emitter instead of a
+    * whole plane, and no MCU padding to twice its blocks. */
+   if (s->img_n == 1)
+      z->img_comp[0].h = z->img_comp[0].v = 1;
 
    for (i = 0; i < s->img_n; ++i)
    {
@@ -4240,9 +4313,22 @@ static void rjpeg_setup_jpeg(rjpeg_jpeg *j)
 }
 
 /* clean up the temporary component buffers */
+/* The profile's chunks forgotten and its transform let go, for the
+ * next image */
+static void rjpeg_icc_reset(rjpeg_jpeg *j)
+{
+   image_cms_free(j->cms);
+   j->cms       = NULL;
+   j->icc_count = 0;
+   memset(j->icc_at, 0, sizeof(j->icc_at));
+}
+
 static void rjpeg_cleanup_jpeg(rjpeg_jpeg *j)
 {
    int i;
+
+   image_cms_free(j->cms);
+   j->cms = NULL;
 
    if (j->spare_arena)
    {
@@ -4432,6 +4518,7 @@ static void rjpeg_iter_init(rjpeg_t *rjpeg, rjpeg_jpeg *j)
    j->app14_transform = -1;   /* no Adobe APP14 seen yet */
    j->jfif            = 0;
    j->rgb             = 0;
+   rjpeg_icc_reset(j);
 
    /* Context fields embedded in j */
    j->img_buffer          = (uint8_t*)rjpeg->buff_data;
@@ -4468,6 +4555,7 @@ bool rjpeg_start(rjpeg_t *rjpeg)
 
    j->spare_arena      = NULL;
    j->spare_arena_size = 0;
+   j->cms              = NULL;
    rjpeg_iter_init(rjpeg, j);
    return true;
 }
@@ -4507,6 +4595,47 @@ bool rjpeg_is_valid(rjpeg_t *rjpeg)
  * to the largest component (1 or 2 for all common JPEGs; anything else
  * falls back to the generic box resampler).  Returns 0 on allocation
  * failure. */
+/* The APP2 profile to sRGB, NULL when it changes nothing or cannot be
+ * used.  One chunk, nearly every file, is read where it lies; more
+ * are joined once, in order, and let go once the tables are made. */
+static void rjpeg_cms_begin(rjpeg_jpeg *j)
+{
+   struct image_cms_space sp;
+   const uint8_t *p   = NULL;
+   uint8_t       *own = NULL;
+   size_t         len = 0;
+   unsigned       i;
+
+   image_cms_free(j->cms);
+   j->cms = NULL;
+   if (!j->icc_count || (j->img_n != 1 && j->img_n != 3))
+      return;
+   for (i = 0; i < j->icc_count; i++)
+   {
+      if (!j->icc_at[i])
+         return;
+      len += j->icc_len[i];
+   }
+   if (j->icc_count == 1)
+      p = j->icc_at[0];
+   else
+   {
+      size_t at = 0;
+      if (!(own = (uint8_t*)malloc(len)))
+         return;
+      for (i = 0; i < j->icc_count; i++)
+      {
+         memcpy(own + at, j->icc_at[i], j->icc_len[i]);
+         at += j->icc_len[i];
+      }
+      p = own;
+   }
+   if (     image_cms_icc_is_gray(p, len) == (j->img_n == 1)
+         && image_cms_space_from_icc(&sp, p, len))
+      j->cms = image_cms_new(&sp, 0);
+   free(own);
+}
+
 static int rjpeg_resample_setup(rjpeg_jpeg *j, rjpeg_resample *res)
 {
    int k;
@@ -4525,6 +4654,7 @@ static int rjpeg_resample_setup(rjpeg_jpeg *j, rjpeg_resample *res)
                &&  j->img_comp[1].id == 'G'
                &&  j->img_comp[2].id == 'B';
    }
+   rjpeg_cms_begin(j);
 
    for (k = 0; k < decode_n; ++k)
    {
@@ -4804,6 +4934,10 @@ static void rjpeg_output_rows(rjpeg_jpeg *z, rjpeg_resample *res,
          }
       }
 
+      /* To sRGB in place, the row still in cache */
+      if (z->cms)
+         image_cms_row_bytes(z->cms, out, z->img_x, supports_rgba);
+
       if (rows && rows->done)
          rows->done(rows->user, jj, out);
 
@@ -4871,6 +5005,42 @@ static int rjpeg_plane_ring_undo(rjpeg_jpeg *z)
    return 1;
 }
 
+/* The rows are about to begin: their size() is asked once, and the
+ * row the caller may leave to rjpeg is made.  A size declined under
+ * rjpeg_set_rows drops the rows, and the image is made instead. */
+static bool rjpeg_rows_begin(rjpeg_t *rjpeg, const rjpeg_jpeg *j)
+{
+   const struct rjpeg_rows *rows = rjpeg->rows;
+   size_t need;
+
+   if (!rows)
+      return true;
+   if (rjpeg->rows_sized)
+      return rjpeg->rows_ok;
+   rjpeg->rows_sized = true;
+   rjpeg->rows_ok    = false;
+   if (rows->size && !rows->size(rows->user, j->img_x, j->img_y))
+   {
+      if (!rjpeg->rows_soft)
+         return false;
+      rjpeg->rows      = NULL;
+      rjpeg->rows_soft = false;
+      return true;
+   }
+   need = (size_t)4 * j->img_x;
+   if (rjpeg->row_buf_size < need)
+   {
+      uint8_t *buf = (uint8_t*)malloc(need);
+      if (!buf)
+         return false;
+      free(rjpeg->row_buf);
+      rjpeg->row_buf      = buf;
+      rjpeg->row_buf_size = need;
+   }
+   rjpeg->rows_ok = true;
+   return true;
+}
+
 /* Initialize the fused iterate+resample state after the header is parsed.
  * Sets up resample contexts and allocates the output buffer. */
 static int rjpeg_iterate_init_resample(rjpeg_t *rjpeg)
@@ -4879,8 +5049,10 @@ static int rjpeg_iterate_init_resample(rjpeg_t *rjpeg)
 
    if (!rjpeg_resample_setup(j, rjpeg->iter_res))
       return 0;
+   if (!rjpeg_rows_begin(rjpeg, j))
+      return 0;
 
-   /* rjpeg_decode_rows: the rows go to the caller, there is no image */
+   /* Rows to the caller: there is no image */
    if (!rjpeg->rows)
    {
       /* (size_t) casts: img_x and img_y are uint32_t.  Even with the
@@ -4906,6 +5078,11 @@ static int rjpeg_iterate_init_resample(rjpeg_t *rjpeg)
    rjpeg->iter_resample_ready = 1;
    return 1;
 }
+
+/* One component, not subsampled: its blocks and its MCUs coincide */
+#define RJPEG_GREY_1X1(j) (    (j)->img_n == 1 \
+                            && (j)->img_comp[0].h == 1 \
+                            && (j)->img_comp[0].v == 1)
 
 bool rjpeg_iterate_image(rjpeg_t *rjpeg)
 {
@@ -4988,13 +5165,16 @@ bool rjpeg_iterate_image(rjpeg_t *rjpeg)
          rjpeg->iter_mcu_row = 0;
 
          /* For non-interleaved single-component scans, fall back
-          * to the monolithic path (same rationale as progressive).
-          * Grayscale lands here too: a single-component scan uses the
-          * non-interleaved MCU geometry (one block per MCU) that the
-          * per-MCU-row driver does not speak.  The monolithic parser
-          * writes whole-plane addresses, so the fusion must stand
-          * down and any plane ring must be reverted first. */
-         if (j->scan_n == 1)
+          * to the monolithic path (same rationale as progressive): a
+          * single-component scan uses the non-interleaved MCU geometry
+          * (one block per MCU) that the per-MCU-row driver does not
+          * speak.  The monolithic parser writes whole-plane addresses,
+          * so the fusion must stand down and any plane ring must be
+          * reverted first.  A grayscale image of 1x1 sampling is the
+          * exception: its one component's blocks are its MCUs either
+          * way, in the same order, so the per-MCU-row driver decodes it
+          * as it is, and the fusion emits it a row at a time. */
+         if (j->scan_n == 1 && !RJPEG_GREY_1X1(j))
          {
             rjpeg->iter_resample_ready = 0;
             if (j->plane_ring && !rjpeg_plane_ring_undo(j))
@@ -5063,7 +5243,7 @@ bool rjpeg_iterate_image(rjpeg_t *rjpeg)
           * emitter nor a three-span ring can serve. */
          if (      !rjpeg->iter_resample_ready
                &&  !j->progressive
-               &&   j->img_n > 1
+               &&  (j->img_n > 1 || RJPEG_GREY_1X1(j))
                &&   j->scan_n == j->img_n)
             rjpeg_iterate_init_resample(rjpeg);
          if (!rjpeg->iter_resample_ready && j->plane_ring)
@@ -5211,11 +5391,20 @@ bool rjpeg_iterate_image(rjpeg_t *rjpeg)
                return false;
             }
          }
-         else if (!rjpeg_parse_entropy_one_mcu_row_interleaved(
-                  j, rjpeg->iter_mcu_row))
+         else
          {
-            rjpeg->iter_state = RJPEG_ITER_ERROR;
-            return false;
+            /* The whole file is here now, but the row may be the retry
+             * of one that stalled at the frontier: hit_wall is still set
+             * from that attempt, and every block decode reads it as a
+             * stall, failing the row - and with it the image - for good.
+             * Nothing can stall any more, so it is clear. */
+            j->hit_wall = 0;
+            if (!rjpeg_parse_entropy_one_mcu_row_interleaved(
+                     j, rjpeg->iter_mcu_row))
+            {
+               rjpeg->iter_state = RJPEG_ITER_ERROR;
+               return false;
+            }
          }
 
          rjpeg->need_more   = false;
@@ -5507,6 +5696,22 @@ int rjpeg_process_image(rjpeg_t *rjpeg, void **buf_data,
          j             = rjpeg->iter_j;
          rjpeg->iter_j = NULL;
 
+         /* rjpeg_set_rows, and the fusion emitted every row: done,
+          * with no image to hand over. */
+         if (     rjpeg->iter_resample_ready && rjpeg->rows
+               && rjpeg->iter_out_row >= j->img_y)
+         {
+            *buf_data = NULL;
+            *width    = j->img_x;
+            *height   = j->img_y;
+            rjpeg->rows       = NULL;
+            rjpeg->rows_soft  = false;
+            rjpeg_cleanup_jpeg(j);
+            free(j);
+            free(proc);
+            return IMAGE_PROCESS_END;
+         }
+
          /* If the fused iterate+resample already produced the BGRA
           * output, skip the entire resample phase. */
          if (rjpeg->iter_resample_ready && rjpeg->iter_output
@@ -5568,6 +5773,7 @@ int rjpeg_process_image(rjpeg_t *rjpeg, void **buf_data,
             free(proc);
             return IMAGE_PROCESS_ERROR;
          }
+         j->cms = NULL;
 
          /* Zero only fields that need init */
          memset(j->img_comp, 0, sizeof(j->img_comp));
@@ -5602,6 +5808,7 @@ int rjpeg_process_image(rjpeg_t *rjpeg, void **buf_data,
          j->app14_transform  = -1;   /* no Adobe APP14 seen yet */
          j->jfif             = 0;
          j->rgb              = 0;
+         rjpeg_icc_reset(j);
 
          if (!rjpeg_decode_jpeg_image(j))
          {
@@ -5620,13 +5827,23 @@ int rjpeg_process_image(rjpeg_t *rjpeg, void **buf_data,
          return IMAGE_PROCESS_ERROR;
       }
 
-      /* Allocate output buffer (always 4 bytes per pixel) */
-      proc->output = (uint8_t *) malloc(
-            (size_t)4 * (size_t)j->img_x * (size_t)j->img_y);
-      if (!proc->output)
+      if (!rjpeg_rows_begin(rjpeg, j))
       {
          rjpeg_process_free(proc);
          return IMAGE_PROCESS_ERROR;
+      }
+
+      /* Allocate output buffer (always 4 bytes per pixel), unless the
+       * rows go to rjpeg_set_rows's caller */
+      if (!rjpeg->rows)
+      {
+         proc->output = (uint8_t *) malloc(
+               (size_t)4 * (size_t)j->img_x * (size_t)j->img_y);
+         if (!proc->output)
+         {
+            rjpeg_process_free(proc);
+            return IMAGE_PROCESS_ERROR;
+         }
       }
 
       proc->cur_row     = 0;
@@ -5660,7 +5877,7 @@ int rjpeg_process_image(rjpeg_t *rjpeg, void **buf_data,
        * for 1080p images. */
       rjpeg_output_rows(z, proc->res_comp, proc->output,
             &proc->cur_row, proc->cur_row + RJPEG_ROWS_PER_CALL,
-            rjpeg->supports_rgba, NULL, NULL);
+            rjpeg->supports_rgba, rjpeg->rows, rjpeg->row_buf);
 
       if (proc->cur_row < z->img_y)
          return IMAGE_PROCESS_NEXT;
@@ -5670,9 +5887,12 @@ int rjpeg_process_image(rjpeg_t *rjpeg, void **buf_data,
        * Free decode buffers and hand off the pixel buffer. */
       rjpeg_cleanup_jpeg(z);
 
-      /* Transfer ownership of the pixel buffer to the caller */
+      /* Transfer ownership of the pixel buffer to the caller (NULL
+       * when the rows went to rjpeg_set_rows's caller) */
       *buf_data     = proc->output;
       proc->output  = NULL; /* prevent rjpeg_process_free from freeing it */
+      rjpeg->rows      = NULL;
+      rjpeg->rows_soft = false;
 
       /* Clean up the process state */
       rjpeg_process_free(rjpeg->process);
@@ -5691,6 +5911,15 @@ int rjpeg_process_image(rjpeg_t *rjpeg, void **buf_data,
  * caller wanting RGBA pays a full cold repair pass over the output.
  * The task pipeline knows the video driver's preference at setup, so
  * it can hand it over here. */
+void rjpeg_set_rows(rjpeg_t *rjpeg, const struct rjpeg_rows *rows)
+{
+   if (!rjpeg || rjpeg->process || rjpeg->iter_j)
+      return;
+   rjpeg->rows       = rows;
+   rjpeg->rows_soft  = rows != NULL;
+   rjpeg->rows_sized = false;
+}
+
 void rjpeg_set_out_rgba(rjpeg_t *rjpeg, bool rgba)
 {
    if (rjpeg)
@@ -5861,8 +6090,6 @@ static void rjpeg_keep_arena(rjpeg_jpeg *j)
 static bool rjpeg_rows_run(rjpeg_t *rjpeg, rjpeg_jpeg *j,
       const struct rjpeg_rows *rows, unsigned *width, unsigned *height)
 {
-   size_t need;
-
    /* The header, and with it the size */
    rjpeg_iterate_image(rjpeg);
    if (rjpeg->iter_state == RJPEG_ITER_ERROR
@@ -5871,19 +6098,8 @@ static bool rjpeg_rows_run(rjpeg_t *rjpeg, rjpeg_jpeg *j,
 
    *width  = j->img_x;
    *height = j->img_y;
-   if (rows->size && !rows->size(rows->user, j->img_x, j->img_y))
+   if (!rjpeg_rows_begin(rjpeg, j))
       return false;
-
-   need = (size_t)4 * j->img_x;
-   if (rjpeg->row_buf_size < need)
-   {
-      uint8_t *buf = (uint8_t*)malloc(need);
-      if (!buf)
-         return false;
-      free(rjpeg->row_buf);
-      rjpeg->row_buf      = buf;
-      rjpeg->row_buf_size = need;
-   }
 
    while (rjpeg_iterate_image(rjpeg))
       ;
@@ -5926,6 +6142,7 @@ bool rjpeg_decode_rows(rjpeg_t *rjpeg, const uint8_t *data, size_t len,
          return false;
       j->spare_arena      = NULL;
       j->spare_arena_size = 0;
+      j->cms              = NULL;
       rjpeg->kept_j       = j;
    }
 
@@ -5940,6 +6157,8 @@ bool rjpeg_decode_rows(rjpeg_t *rjpeg, const uint8_t *data, size_t len,
    rjpeg->row_bytes_est  = 0;
    rjpeg->supports_rgba  = rgba;
    rjpeg->rows           = rows;
+   rjpeg->rows_soft      = false;
+   rjpeg->rows_sized     = false;
    rjpeg_iter_init(rjpeg, j);
    rjpeg->iter_finish_comp = 0;
    rjpeg->iter_finish_row  = 0;

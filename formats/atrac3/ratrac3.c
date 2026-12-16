@@ -39,6 +39,14 @@
  * decoder's output is the encoder's input with its polarity inverted;
  * this one keeps the input's polarity, as PPSSPP's decoder does. */
 
+/*
+ * What it implements: mono/stereo ATRAC3 frame decoding, including
+ * joint stereo, s16/float output and history snapshots.
+ *
+ * What it does not implement: ATRAC encoding or whole-container
+ * demuxing; the caller supplies complete frames.
+ */
+
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -1020,11 +1028,8 @@ static bool ratrac3_parse_unit(ratrac3_t *d, ratrac3_br_t *b,
    if (b->pos > b->len * 8)
       return false;
 
-   /* The reference synthesises the spectral coefficients of only as
-    * many bands as reach the start of the last coded subband, or, with
-    * tonal components, of two bands more than the last one those
-    * reach; tonal values themselves are always kept. */
-   cut = (ratrac3_sb[field] + 255) >> 8;
+   /* Include the end of the last coded subband. */
+   cut = (ratrac3_sb[n] + 255) >> 8;
    if (tonal_max >= 0)
    {
       unsigned t = (unsigned)((tonal_max + 1) >> 8) + 2;

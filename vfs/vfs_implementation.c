@@ -65,6 +65,10 @@
 #endif
 
 #include <fcntl.h>
+/* uClibc (OpenDingux GCW0) declares it only under _GNU_SOURCE */
+#ifndef O_CLOEXEC
+#define O_CLOEXEC 0
+#endif
 #if defined(__linux__)
 #include <linux/falloc.h>
 #endif
@@ -201,6 +205,7 @@
 #endif
 
 #include <vfs/vfs_implementation.h>
+#include <vfs/vfs_implementation_file.h>
 #ifdef VFS_HAVE_WRITEV
 #include <sys/uio.h>
 #endif
@@ -691,8 +696,7 @@ static int path_is_smb(const char *p)
 {
    return (p
          && p[0] == 's' && p[1] == 'm' && p[2] == 'b'
-         && p[3] == ':' && p[4] == '/' && p[5] == '/'
-         && p[6] != '\0');
+         && p[3] == ':' && p[4] == '/' && p[5] == '/');
 }
 #endif
 #ifdef HAVE_NFSCLIENT
@@ -825,6 +829,13 @@ int64_t retro_vfs_file_seek_internal(
 /* Every NT, whatever _WIN32_WINNT the build names: the second handle
  * is found at run time (vfs_positional_handle) */
 #define VFS_POSITIONAL_WIN32 1
+#endif
+/* A glibc-derived C library declares pread() only under UNIX98 or
+ * POSIX.1-2008, which the profile in force may not ask for (uClibc on
+ * OpenDingux GCW0); positional I/O then reports -1 and the caller seeks */
+#if defined(VFS_POSITIONAL_POSIX) && defined(__GLIBC__) \
+   && !defined(__USE_UNIX98) && !defined(__USE_XOPEN2K8)
+#undef VFS_POSITIONAL_POSIX
 #endif
 
 #ifdef VFS_POSITIONAL_WIN32
@@ -1881,9 +1892,7 @@ static libretro_vfs_implementation_file *vfs_file_open(
 #ifdef O_NOCTTY
                   flags |= O_NOCTTY;
 #endif
-#ifdef O_CLOEXEC
                   flags |= O_CLOEXEC;
-#endif
                }
                /* What fopen() creates a file with, less the umask */
                stream->fd          = open(path, flags,
@@ -2833,12 +2842,18 @@ end:
    free(in);
    return ok ? s : NULL;
 #else
-   char head[PATH_MAX_LENGTH];
-   char joined[PATH_MAX_LENGTH];
+   /* head and joined in one block on the heap: two paths are more than
+    * a thread's stack on the small targets can spare */
+   char *head;
+   char *joined;
+   char *ret       = NULL;
    size_t cut;
    char *real_path = NULL;
-   if (!s || !*s || strlcpy(head, s, sizeof(head)) >= sizeof(head))
+   if (!s || !*s || !(head = (char*)malloc(2 * PATH_MAX_LENGTH)))
       return NULL;
+   joined = head + PATH_MAX_LENGTH;
+   if (strlcpy(head, s, PATH_MAX_LENGTH) >= PATH_MAX_LENGTH)
+      goto end;
    cut = strlen(head);
    for (;;)
    {
@@ -2858,29 +2873,32 @@ end:
    if (!real_path)
    {
       /* No part of it exists: by its text alone */
-      if (strlcpy(joined, s, sizeof(joined)) >= sizeof(joined))
-         return NULL;
+      if (strlcpy(joined, s, PATH_MAX_LENGTH) >= PATH_MAX_LENGTH)
+         goto end;
    }
    else
    {
       const char *tail = s + cut;
-      size_t _len      = strlcpy(joined, real_path, sizeof(joined));
+      size_t _len      = strlcpy(joined, real_path, PATH_MAX_LENGTH);
       free(real_path);
-      if (_len >= sizeof(joined))
-         return NULL;
+      if (_len >= PATH_MAX_LENGTH)
+         goto end;
       if (*tail)
       {
-         if (_len + 1 + strlen(tail) >= sizeof(joined))
-            return NULL;
+         if (_len + 1 + strlen(tail) >= PATH_MAX_LENGTH)
+            goto end;
          if (_len == 0 || joined[_len - 1] != '/')
             joined[_len++] = '/';
-         strlcpy(joined + _len, tail, sizeof(joined) - _len);
+         strlcpy(joined + _len, tail, PATH_MAX_LENGTH - _len);
       }
    }
-   if (!path_resolve_lexical(joined, sizeof(joined)))
-      return NULL;
+   if (!path_resolve_lexical(joined, PATH_MAX_LENGTH))
+      goto end;
    strlcpy(s, joined, len);
-   return s;
+   ret = s;
+end:
+   free(head);
+   return ret;
 #endif
 }
 
@@ -6056,7 +6074,6 @@ struct libretro_vfs_implementation_dir
 #endif
 #ifdef HAVE_SMBCLIENT
    smb_dir_handle* smb_handle;
-   char smb_path[PATH_MAX_LENGTH];
    bool smb_is_dir;
 #endif
 #ifdef HAVE_NFSCLIENT
@@ -6798,7 +6815,7 @@ libretro_vfs_implementation_dir *retro_vfs_opendir_impl(
       const char *name, bool include_hidden)
 {
 #if defined(_WIN32)
-   char path_buf[1024];
+   char *path_buf;
    size_t _len;
 #if defined(LEGACY_WIN32) || defined(LEGACY_WIN32_RUNTIME)
    char *path_local   = NULL;
@@ -6836,7 +6853,6 @@ libretro_vfs_implementation_dir *retro_vfs_opendir_impl(
          return NULL;
       }
       rdir->smb_handle  = dh;
-      rdir->smb_path[0] = '\0';
       rdir->smb_is_dir  = false;
       return rdir;
    }
@@ -6885,7 +6901,15 @@ libretro_vfs_implementation_dir *retro_vfs_opendir_impl(
 #endif
 
 #if defined(_WIN32)
-   _len = strlcpy(path_buf, name, sizeof(path_buf));
+   /* The path, a separator and the "*" the search appends */
+   _len = strlen(name);
+   if (!(path_buf = (char*)malloc(_len + 3)))
+   {
+      free(rdir->orig_path);
+      free(rdir);
+      return NULL;
+   }
+   memcpy(path_buf, name, _len);
    /* Non-NT platforms don't like extra slashes in the path */
    if (path_buf[_len - 1] != '\\')
       path_buf [_len++]    = '\\';
@@ -6918,6 +6942,7 @@ libretro_vfs_implementation_dir *retro_vfs_opendir_impl(
    if (path_wide)
       free(path_wide);
 #endif
+   free(path_buf);
 
 #elif defined(VITA)
    rdir->directory       = sceIoDopen(name);
@@ -6974,7 +6999,6 @@ bool retro_vfs_readdir_impl(libretro_vfs_implementation_dir *rdir)
       struct smbc_dirent *de = retro_vfs_readdir_smb(rdir->smb_handle);
       if (!de)
          return false;
-      strlcpy(rdir->smb_path, de->name, sizeof(rdir->smb_path));
       rdir->smb_is_dir = (de->type == RETRO_SMB_DIRENT_DIR);
       return true;
    }
@@ -7082,7 +7106,8 @@ const char *retro_vfs_dirent_get_name_impl(libretro_vfs_implementation_dir *rdir
 {
 #ifdef HAVE_SMBCLIENT
    if (rdir->smb_handle)
-      return rdir->smb_path;
+      /* Borrowed from the directory handle until its next readdir/close. */
+      return rdir->smb_handle->entry_valid ? rdir->smb_handle->ent.name : NULL;
 #endif
 #ifdef HAVE_NFSCLIENT
    if (rdir->nfs_handle)
@@ -7177,12 +7202,183 @@ bool retro_vfs_dirent_is_dir_impl(libretro_vfs_implementation_dir *rdir)
    }
 }
 
+#if defined(_WIN32) && !defined(_XBOX)
+#ifndef FILE_ATTRIBUTE_REPARSE_POINT
+#define FILE_ATTRIBUTE_REPARSE_POINT 0x00000400
+#endif
+/* A symbolic link's and a junction's reparse tags. Other reparse
+ * points (a cloud file's placeholder, a deduplicated file) are the
+ * file or folder itself. */
+#define VFS_REPARSE_TAG_SYMLINK     0xA000000CUL
+#define VFS_REPARSE_TAG_MOUNT_POINT 0xA0000003UL
+#define VFS_FIND_DATA_IS_LINK(fd) \
+   (   ((fd)->dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) \
+    && (   (unsigned long)(fd)->dwReserved0 == VFS_REPARSE_TAG_SYMLINK \
+        || (unsigned long)(fd)->dwReserved0 == VFS_REPARSE_TAG_MOUNT_POINT))
+#endif
+
+#if !defined(_WIN32) && !defined(VITA) && !defined(__PSL1GHT__) \
+      && !defined(__PS3__) && !defined(VFS_HAVE_FSTATAT) \
+      && defined(VFS_HAVE_POSIX_METADATA)
+/* lstat on the joined path, where there is no fstatat; the path is on
+ * the heap to keep within the 2 KiB thread-stack budget. One that
+ * cannot be asked is not a folder to walk into. */
+static VFS_NOINLINE bool retro_vfs_dirent_is_link_slow(
+      libretro_vfs_implementation_dir *rdir)
+{
+   struct stat st;
+   char *path;
+   bool link                  = true;
+   const struct dirent *entry = (const struct dirent*)rdir->entry;
+   if (!rdir->orig_path || !(path = (char*)malloc(PATH_MAX_LENGTH)))
+      return true;
+   fill_pathname_join_special(path, rdir->orig_path, entry->d_name,
+         PATH_MAX_LENGTH);
+   if (lstat(path, &st) == 0)
+      link = S_ISLNK(st.st_mode) != 0;
+   free(path);
+   return link;
+}
+#endif
+
+/* Whether the current entry is a link of its own (a symbolic link, or
+ * on Windows a symbolic link or junction), which a walk that must stay
+ * in its tree does not descend into. dirent_is_dir follows links. */
+bool retro_vfs_dirent_is_link_impl(libretro_vfs_implementation_dir *rdir)
+{
+   if (!rdir)
+      return false;
+#ifdef HAVE_SMBCLIENT
+   if (rdir->smb_handle)
+      return false;
+#endif
+#ifdef HAVE_NFSCLIENT
+   if (rdir->nfs_handle)
+      return false;
+#endif
+#if defined(ANDROID) && defined(HAVE_SAF)
+   if (rdir->saf_directory != NULL)
+      return false;
+#endif
+#if defined(_WIN32) && !defined(_XBOX)
+#if defined(LEGACY_WIN32_RUNTIME)
+   if (win32_needs_local_encoding())
+      return VFS_FIND_DATA_IS_LINK(&rdir->entry.a);
+   return VFS_FIND_DATA_IS_LINK(&rdir->entry.w);
+#else
+   return VFS_FIND_DATA_IS_LINK(&rdir->entry);
+#endif
+#elif defined(_WIN32) || defined(VITA) || defined(__PSL1GHT__) || defined(__PS3__)
+   return false;
+#else
+   {
+      const struct dirent *entry = (const struct dirent*)rdir->entry;
+      if (!entry)
+         return false;
+#if defined(DT_DIR) && defined(DT_LNK)
+      if (entry->d_type == DT_LNK)
+         return true;
+      if (entry->d_type != DT_UNKNOWN)
+         return false;
+#endif
+#if defined(VFS_HAVE_FSTATAT)
+      {
+         struct stat st;
+         /* one that cannot be asked is not a folder to walk into */
+         if (fstatat(dirfd(rdir->directory), entry->d_name, &st,
+                  AT_SYMLINK_NOFOLLOW) < 0)
+            return true;
+         return S_ISLNK(st.st_mode) != 0;
+      }
+#elif defined(VFS_HAVE_POSIX_METADATA)
+      return retro_vfs_dirent_is_link_slow(rdir);
+#else
+      return false;
+#endif
+   }
+#endif
+}
+
+/* Whether @path names a link of its own, as dirent_is_link says of an
+ * entry. */
+bool retro_vfs_path_is_link_impl(const char *path)
+{
+   if (!path || !*path)
+      return false;
+#if defined(ANDROID) && defined(HAVE_SAF)
+   if (path_is_saf(path))
+      return false;
+#endif
+#if defined(_WIN32) && !defined(_XBOX)
+   {
+      HANDLE h  = INVALID_HANDLE_VALUE;
+      bool link = false;
+#if defined(LEGACY_WIN32_RUNTIME)
+      if (win32_needs_local_encoding())
+      {
+         WIN32_FIND_DATAA fd;
+         char *path_local = utf8_to_local_string_alloc(path);
+         if (path_local)
+         {
+            if ((h = FindFirstFileA(path_local, &fd)) != INVALID_HANDLE_VALUE)
+               link = VFS_FIND_DATA_IS_LINK(&fd);
+            free(path_local);
+         }
+      }
+      else
+      {
+         WIN32_FIND_DATAW fd;
+         wchar_t *path_wide = utf8_to_utf16_string_alloc(path);
+         if (path_wide)
+         {
+            if ((h = FindFirstFileW(path_wide, &fd)) != INVALID_HANDLE_VALUE)
+               link = VFS_FIND_DATA_IS_LINK(&fd);
+            free(path_wide);
+         }
+      }
+#elif defined(LEGACY_WIN32)
+      {
+         WIN32_FIND_DATA fd;
+         char *path_local = utf8_to_local_string_alloc(path);
+         if (path_local)
+         {
+            if ((h = FindFirstFile(path_local, &fd)) != INVALID_HANDLE_VALUE)
+               link = VFS_FIND_DATA_IS_LINK(&fd);
+            free(path_local);
+         }
+      }
+#else
+      {
+         WIN32_FIND_DATAW fd;
+         wchar_t *path_wide = utf8_to_utf16_string_alloc(path);
+         if (path_wide)
+         {
+            if ((h = FindFirstFileW(path_wide, &fd)) != INVALID_HANDLE_VALUE)
+               link = VFS_FIND_DATA_IS_LINK(&fd);
+            free(path_wide);
+         }
+      }
+#endif
+      if (h != INVALID_HANDLE_VALUE)
+         FindClose(h);
+      return link;
+   }
+#elif defined(VFS_HAVE_POSIX_METADATA)
+   {
+      struct stat st;
+      return lstat(path, &st) == 0 && S_ISLNK(st.st_mode);
+   }
+#else
+   return false;
+#endif
+}
+
 /* The join-and-stat fallback: one full-path stat per entry, which is
  * exactly what a caller without dirent_stat would do itself.  Split out
  * so the fast paths do not carry its frame, and the joined path is on
  * the heap to keep this one within the 2 KiB thread-stack budget.  Only
  * compiled where some branch of dirent_stat reaches it. */
-#if defined(HAVE_SMBCLIENT) || defined(HAVE_NFSCLIENT) || (defined(ANDROID) && defined(HAVE_SAF)) \
+#if defined(HAVE_NFSCLIENT) || (defined(ANDROID) && defined(HAVE_SAF)) \
       || !(defined(_WIN32) || defined(VITA) \
             || defined(VFS_HAVE_FSTATAT))
 static VFS_NOINLINE int retro_vfs_dirent_stat_slow(
@@ -7207,7 +7403,7 @@ int retro_vfs_dirent_stat_impl(libretro_vfs_implementation_dir *rdir,
       return 0;
 #ifdef HAVE_SMBCLIENT
    if (rdir->smb_handle)
-      return retro_vfs_dirent_stat_slow(rdir, size, mtime);
+      return retro_vfs_dirent_stat_smb(rdir->smb_handle, size, mtime);
 #endif
 #ifdef HAVE_NFSCLIENT
    if (rdir->nfs_handle)

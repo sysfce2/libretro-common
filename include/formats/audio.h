@@ -74,8 +74,8 @@ enum audio_type_enum
    AUDIO_TYPE_MP3,
    AUDIO_TYPE_MOD,  /* tracker module: MOD / S3M / XM (rmodtracker) */
    AUDIO_TYPE_OPUS, /* Opus (ropus); demuxed, Ogg (.opus) or WebM (.weba) */
-   AUDIO_TYPE_AAC,  /* AAC-LC (raac); demuxed path, an ADTS buffer
-                    * (.aac), or a whole MP4/M4A buffer when rmp4 is
+   AUDIO_TYPE_AAC,  /* AAC-LC (raac); demuxed path, ADTS (.aac),
+                    * LOAS/LATM (.loas/.latm), or MP4/M4A when rmp4 is
                     * built in                                          */
    AUDIO_TYPE_LPCM, /* linear PCM (rlpcm); the samples themselves, from
                      * a .lpcm or .pcm buffer. The shape comes from a
@@ -200,14 +200,15 @@ bool  audio_transfer_set_start_trim(void *data, enum audio_type_enum type,
 void audio_transfer_set_output_rate(void *data, enum audio_type_enum type,
       unsigned rate);
 
-/* Tell a decoder how many bytes from the start of the buffer set by
- * set_buffer_ptr are actually resident.  A windowed feeder calls this
- * before audio_transfer_start, so a container header parse is bounded
- * by the permanently-resident head instead of running to the end of
- * the file, and again as the window slides.  Monotonic; 0 means the
- * whole buffer is there, which is the default and what every
- * non-windowed caller wants.  Only the WebM container arms use it;
- * a no-op elsewhere. */
+/* Resident upper byte boundary of a windowed borrowed buffer. Call before
+ * start and raise it as the feeder commits more data. Bounds are monotonic
+ * within a forward pass; 0 means fully resident (the default). Arms without
+ * window support ignore it.
+ * WAV requires its complete chunk headers resident at start; the supplied
+ * buffer size still describes the whole file and determines duration. Reads
+ * stop at complete resident frames/ADPCM blocks. Keep the initial nonzero
+ * bound resident as a permanent head: seek restores that bound until the
+ * feeder publishes a wall for the new position. */
 void audio_transfer_set_avail(void *data, enum audio_type_enum type,
       size_t avail);
 
@@ -247,7 +248,7 @@ enum audio_type_enum audio_transfer_webm_audio_track_type(const void *buf,
  * AUDIO_TYPE_WAV, WMA in RIFF and xWMA as AUDIO_TYPE_WMA, ATRAC3 and
  * ATRAC3plus as AUDIO_TYPE_ATRAC), OpenMG (AUDIO_TYPE_ATRAC), ASF, MP4 and
  * M4A (AUDIO_TYPE_AAC; start finds the AAC track, if there is one),
- * tracker modules, then raw streams - AC-3, ADTS and MPEG audio - by a
+ * tracker modules, then raw streams - AC-3, ADTS, LOAS and MPEG audio - by a
  * frame header with another where it says the next frame starts, in
  * the first 64 KiB. Only the arms this build has; AUDIO_TYPE_NONE for
  * anything else. @skip (may be NULL) is where the arm's buffer starts:
@@ -298,12 +299,11 @@ bool  audio_transfer_info(void *data, enum audio_type_enum type,
  * into 'out', stores the number of frames actually produced in *frames_out
  * (may be NULL), and returns AUDIO_PROCESS_NEXT while data remains,
  * AUDIO_PROCESS_END at end of stream (frames produced 0), or
- * AUDIO_PROCESS_ERROR.  NEXT with zero frames produced means starved,
- * not finished: a windowed source stopped at its resident bound
- * (audio_transfer_set_avail) and the same call succeeds once the
- * feeder has raised it - the caller must not treat the empty read as
- * the stream ending, or a looping voice rewinds mid-file whenever its
- * feeder runs a tick behind.  s16 is exact for the integer codecs (FLAC, and
+ * AUDIO_PROCESS_ERROR. NEXT with zero frames produced is not finished:
+ * input may be at its resident bound, or bounded metadata/resync work
+ * may have yielded. Retry on the next decode step, feeding the requested
+ * frontier when input is starved. Never treat an empty NEXT as EOF.
+ * s16 is exact for the integer codecs (FLAC, and
  * WAV other than its float form); f32 is
  * the native path for the float mixer.  Producing fewer frames than asked
  * is not end of stream, and END is not latched: a demuxed packet set that
@@ -326,7 +326,8 @@ int   audio_transfer_read_f32(void *data, enum audio_type_enum type,
  * material the demuxer keeps borrowed pointers into. DVD LPCM reports the
  * encoded read frontier; a partially emitted block lives in owned carry. */
 size_t audio_transfer_buffer_tell(void *data, enum audio_type_enum type);
-/* Complete encoded element blocking the next read, or zero. Query only
+/* Resident-byte boundary requested for the next read, or zero. Zero may
+ * also mean bounded work yielded: retry on the next decode step. Query only
  * with exclusive decoder ownership. This is admission demand, never a
  * byte-release frontier. */
 size_t audio_transfer_buffer_read_end(void *data, enum audio_type_enum type);
@@ -350,7 +351,8 @@ size_t audio_transfer_buffer_read_end(void *data, enum audio_type_enum type);
 bool  audio_transfer_seek(void *data, enum audio_type_enum type,
       uint64_t frame);
 
-/* Exclusive-owner bounded seek preparation, MP4 AAC and Matroska/WebM
+/* Exclusive-owner bounded seek preparation, native FLAC (using its seek
+ * table when present), MP4 AAC and Matroska/WebM
  * AAC, Opus and Vorbis.
  * Targets use container movie frames, including gaps and the declared tail.
  * AAC maps <=256 sample-table timestamps per metadata slice, then selects

@@ -27,6 +27,14 @@
  * H.264 (avc1, with its avcC extradata) and H.265 (hvc1/hev1, with
  * hvcC) added to the codec dispatch. */
 
+/*
+ * What it implements: MP4 video-to-image and animation dispatch through
+ * software decoders and available hardware backends.
+ *
+ * What it does not implement: decoding a codec without a compiled
+ * software path or compatible hardware backend.
+ */
+
 #include <stdlib.h>
 #include <string.h>
 
@@ -896,14 +904,18 @@ static int rmp4_video_hwf_take(rmp4_video_stream_t *s)
          : rh264_video_hw_frame(s->h264, &f)) != 0)
       return -1;
    rmp4_video_hwf_drop(s);
-   /* the track's size is the frame's: a picture smaller cannot be one */
-   if (f.width < s->width || f.height < s->height)
+   /* H.264 in-band SPS may change dimensions after a seek. The exported
+    * frame already carries its visible rectangle and owns that surface. */
+   if (!s->h264 && (f.width < s->width || f.height < s->height))
    {
       video_hw_frame_abandon(&f);
       return -1;
    }
-   f.width  = s->width;
-   f.height = s->height;
+   if (!s->h264)
+   {
+      f.width  = s->width;
+      f.height = s->height;
+   }
    if (     s->matrix == 1
          || (s->matrix != 5 && s->matrix != 6 && s->height >= 720))
       yuv |= IMAGE_YUV_FLAG_BT709;
@@ -2005,7 +2017,7 @@ static int rmp4_video_stream_advance(rmp4_video_stream_t *s,
 
    if (!s)
       return -1;
-   bounded = s->h265_ahead && s->h265 && rh265_video_is_hw(s->h265);
+   bounded = s->h265 && rh265_video_is_hw(s->h265);
    s->completed = 0;
    s->waiting = 0;
 #ifdef HAVE_RAV1
@@ -2208,6 +2220,46 @@ int rmp4_video_stream_set_planar(rmp4_video_stream_t *s, int planar)
    return 1;
 }
 
+bool rmp4_video_stream_retain_planar(const rmp4_video_stream_t *s,
+      void **owner, void (**release)(void*))
+{
+   void *held;
+   if (!s || !owner || !release || !s->borrowed_planar.planes[0])
+      return false;
+   if (s->rndr_kind == 1)
+   {
+      held = rvp8_video_retain_planes(s->vp8);
+      if (!held) return false;
+      *owner = held;
+      *release = rvp8_video_release_planes;
+      return true;
+   }
+#ifdef HAVE_RVP9
+   if (s->rndr_kind == 2)
+   {
+      held = rvp9_retain_planes(s->vp9, s->borrowed_planar.planes[0]);
+      if (!held) return false;
+      *owner = held;
+      *release = rvp9_release_planes;
+      return true;
+   }
+#endif
+   if (s->rndr_kind == 4)
+   {
+      held = rh265_video_retain_planes(s->h265);
+      if (!held) return false;
+      *owner = held;
+      *release = rh265_video_release_planes;
+      return true;
+   }
+   if (s->rndr_kind != 3) return false;
+   held = rh264_video_retain_planes(s->h264);
+   if (!held) return false;
+   *owner = held;
+   *release = rh264_video_release_planes;
+   return true;
+}
+
 const struct texture_planar *rmp4_video_stream_borrowed_planar(
       const rmp4_video_stream_t *s)
 {
@@ -2283,6 +2335,37 @@ typedef struct
                  half floats, rows of dst_stride 8-byte pixels */
 } rmp4_blit_ctx_t;
 
+static void rmp4_video_blit_vp9_rows(const rmp4_blit_ctx_t *c,
+      unsigned row0, unsigned rows)
+{
+   const int16_t *k = rmp4_video_coefs(c->matrix, 0, c->range);
+   unsigned row, x;
+   for (row = row0; row < row0 + rows; row++)
+      for (x = 0; x < c->w; x++)
+      {
+         size_t a = (size_t)row * c->ys + x;
+         size_t b = (size_t)(row >> c->cvsh) * c->uvs + (x >> c->chsh);
+         int y, u, v;
+         uint32_t *dst = c->dst + (size_t)row * c->dst_stride + x;
+         if (c->bd == 8)
+         {
+            y = ((const uint8_t*)c->y)[a];
+            u = ((const uint8_t*)c->u)[b]; v = ((const uint8_t*)c->v)[b];
+         }
+         else
+         {
+            y = ((const uint16_t*)c->y)[a] >> (c->bd - 8);
+            u = ((const uint16_t*)c->u)[b] >> (c->bd - 8);
+            v = ((const uint16_t*)c->v)[b] >> (c->bd - 8);
+         }
+         if (c->kind == 7)
+            *dst = 0xff000000u | ((uint32_t)(c->argb ? v : u) << 16)
+                  | ((uint32_t)y << 8) | (uint32_t)(c->argb ? u : v);
+         else
+            *dst = rmp4_video_yuv_px(y, u, v, k, c->range, c->argb);
+      }
+}
+
 static void rmp4_video_blit_rows(void *arg, unsigned row0, unsigned rows)
 {
    const rmp4_blit_ctx_t *c = (const rmp4_blit_ctx_t*)arg;
@@ -2290,6 +2373,10 @@ static void rmp4_video_blit_rows(void *arg, unsigned row0, unsigned rows)
    size_t crow              = (size_t)row0 >> c->cvsh;
    switch (c->kind)
    {
+      case 6:
+      case 7:
+         rmp4_video_blit_vp9_rows(c, row0, rows);
+         break;
       case 0:
          rmp4_video_blit_yuv(dst, c->dst_stride, c->w, rows,
                (const uint8_t*)c->y + (size_t)row0 * c->ys, c->ys,
@@ -2359,7 +2446,7 @@ static void rmp4_video_blit_frame(rmp4_video_stream_t *s,
    if (c->kind > 2 && c->kind < 5 && c->transfer == 16
          && (!s->tone.ready || s->tone.peak != c->max_cll))
       rwebm_video_hdr_tone_init(&s->tone, c->max_cll);
-   if (c->kind <= 2 && !(c->matrix == 1 || c->matrix == 5
+   if ((c->kind <= 2 || c->kind == 6) && !(c->matrix == 1 || c->matrix == 5
             || c->matrix == 6 || c->matrix == 9 || c->matrix == 10))
       c->matrix = h >= 720 ? 1 : 5;
    image_blit_bands(s->blit_pool, s->blit_bands, h, 1u << c->cvsh,
@@ -2480,8 +2567,8 @@ static int rmp4_video_shown_planes(const rmp4_video_stream_t *s,
          y   = fb->y;
          u   = fb->u;
          v   = fb->v;
-         ys  = s->vp9->ys;
-         uvs = s->vp9->uvs;
+         ys  = fb->ys;
+         uvs = fb->uvs;
          w   = fb->w;
          h   = fb->h;
          cw  = (w + 1) / 2;
@@ -2615,7 +2702,19 @@ const uint32_t *rmp4_video_stream_render(rmp4_video_stream_t *s)
          const rvp9_fb *fb = &s->vp9->fbs[s->rndr_vp9_show];
          unsigned w = (unsigned)fb->w < s->width  ? (unsigned)fb->w : s->width;
          unsigned h = (unsigned)fb->h < s->height ? (unsigned)fb->h : s->height;
-         if (s->vp9->hd.bit_depth == 10)
+         if (fb->bit_depth == 12 || !fb->subsampling_x || !fb->subsampling_y)
+         {
+            rmp4_blit_ctx_t c;
+            RMP4_BLIT_CTX(c, s, dst, w, fb->y, fb->u, fb->v,
+                  fb->ys, fb->uvs, s->vp9->hd.color_space == 7 ? 7 : 6,
+                  s->emit_argb);
+            c.chsh = fb->subsampling_x;
+            c.cvsh = fb->subsampling_y;
+            c.bd = fb->bit_depth;
+            c.range = s->vp9->hd.color_range;
+            rmp4_video_blit_frame(s, &c, h);
+         }
+         else if (s->vp9->hd.bit_depth == 10)
          {
             /* Colour metadata comes from the sample entry and coded header;
              * untagged files pass zeros and the shared blit picks
@@ -2627,25 +2726,25 @@ const uint32_t *rmp4_video_stream_render(rmp4_video_stream_t *s)
             if (rmp4_video_wants_fp16(s))
             {
                RMP4_BLIT_CTX(c, s, dst, w, fb->y, fb->u, fb->v,
-                     s->vp9->ys, s->vp9->uvs, 5, 0);
+                     fb->ys, fb->uvs, 5, 0);
                s->is_fp16 = 1;
             }
             else if (s->want10)
             {
                RMP4_BLIT_CTX(c, s, dst, w, fb->y, fb->u, fb->v,
-                     s->vp9->ys, s->vp9->uvs, 4, 0);
+                     fb->ys, fb->uvs, 4, 0);
                s->is10 = 1;
             }
             else
                RMP4_BLIT_CTX(c, s, dst, w, fb->y, fb->u, fb->v,
-                     s->vp9->ys, s->vp9->uvs, 3, s->emit_argb ? 0 : 1);
+                     fb->ys, fb->uvs, 3, s->emit_argb ? 0 : 1);
             rmp4_video_blit_frame(s, &c, h);
          }
          else
          {
             rmp4_blit_ctx_t c;
             RMP4_BLIT_CTX(c, s, dst, w, fb->y, fb->u, fb->v,
-                  s->vp9->ys, s->vp9->uvs, 0, s->emit_argb);
+                  fb->ys, fb->uvs, 0, s->emit_argb);
             rmp4_video_blit_frame(s, &c, h);
          }
          return dst;

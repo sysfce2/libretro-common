@@ -20,6 +20,15 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
 
+/*
+ * What it implements: shared still-image and animation dispatch to
+ * compiled backends, as detailed in the capability table below.
+ *
+ * What it does not implement: capabilities missing from an individual
+ * backend; unsupported calls return that interface's failure or empty
+ * result.
+ */
+
 #include <stdint.h>
 #include <string.h>
 #include <stdlib.h>
@@ -285,6 +294,106 @@ void *image_transfer_new(enum image_type_enum type)
          break;
    }
 
+   return NULL;
+}
+
+void *image_transfer_set_rows(void *data, enum image_type_enum type,
+      bool (*size)(void *user, unsigned width, unsigned height),
+      void (*done)(void *user, unsigned y, const uint8_t *px),
+      void *user)
+{
+   (void)size;
+   (void)done;
+   (void)user;
+   if (!data)
+      return NULL;
+   switch (type)
+   {
+      case IMAGE_TYPE_PNG:
+#ifdef HAVE_RPNG
+         {
+            struct rpng_out_rows *rows = (struct rpng_out_rows*)
+               malloc(sizeof(*rows));
+            if (!rows)
+               return NULL;
+            rows->size = size;
+            rows->done = done;
+            rows->user = user;
+            rpng_set_rows((rpng_t*)data, rows);
+            return rows;
+         }
+#else
+         break;
+#endif
+      case IMAGE_TYPE_WEBP:
+#ifdef HAVE_RWEBP
+         {
+            struct rwebp_rows *rows = (struct rwebp_rows*)
+               malloc(sizeof(*rows));
+            if (!rows)
+               return NULL;
+            rows->size = size;
+            rows->done = done;
+            rows->user = user;
+            rwebp_set_rows((rwebp_t*)data, rows);
+            return rows;
+         }
+#else
+         break;
+#endif
+      case IMAGE_TYPE_BMP:
+#ifdef HAVE_RBMP
+         {
+            struct rbmp_rows *rows = (struct rbmp_rows*)
+               malloc(sizeof(*rows));
+            if (!rows)
+               return NULL;
+            rows->size = size;
+            rows->done = done;
+            rows->user = user;
+            rbmp_set_rows((rbmp_t*)data, rows);
+            return rows;
+         }
+#else
+         break;
+#endif
+      case IMAGE_TYPE_JPEG:
+#ifdef HAVE_RJPEG
+         {
+            struct rjpeg_rows *rows = (struct rjpeg_rows*)
+               malloc(sizeof(*rows));
+            if (!rows)
+               return NULL;
+            rows->size = size;
+            rows->row  = NULL;
+            rows->done = done;
+            rows->user = user;
+            rjpeg_set_rows((rjpeg_t*)data, rows);
+            return rows;
+         }
+#else
+         break;
+#endif
+      case IMAGE_TYPE_TGA:
+#ifdef HAVE_RTGA
+         {
+            struct rtga_rows *rows = (struct rtga_rows*)
+               malloc(sizeof(*rows));
+            if (!rows)
+               return NULL;
+            rows->size = size;
+            rows->row  = NULL;
+            rows->done = done;
+            rows->user = user;
+            rtga_set_rows((rtga_t*)data, rows);
+            return rows;
+         }
+#else
+         break;
+#endif
+      default:
+         break;
+   }
    return NULL;
 }
 
@@ -1161,6 +1270,20 @@ bool image_transfer_anim_stream_set_output_stride(void *stream,
 {
    switch (type)
    {
+      case IMAGE_TYPE_PNG:
+#ifdef HAVE_RPNG
+         return rpng_apng_stream_set_output_stride(
+               (rpng_apng_stream_t*)stream, out, stride);
+#else
+         break;
+#endif
+      case IMAGE_TYPE_WEBP:
+#ifdef HAVE_RWEBP
+         return rwebp_anim_stream_set_output_stride(
+               (rwebp_anim_stream_t*)stream, out, stride);
+#else
+         break;
+#endif
       case IMAGE_TYPE_WEBM:
 #ifdef HAVE_RWEBM
          return rwebm_video_stream_set_output_stride(
@@ -1176,9 +1299,7 @@ bool image_transfer_anim_stream_set_output_stride(void *stream,
          break;
 #endif
       default:
-         /* APNG and WEBP compose each frame on a persistent canvas
-          * that the next frame is built from: their frames come out
-          * of the canvas. */
+         /* Other animations compose on a persistent canvas. */
          break;
    }
    return false;
@@ -1257,6 +1378,41 @@ bool image_transfer_anim_stream_borrow_planar(
       default:
          break;
    }
+   return false;
+}
+
+bool image_transfer_anim_stream_retain_pixels(void *stream,
+      enum image_type_enum type, void **owner, void (**release)(void*))
+{
+   (void)stream; (void)type;
+   if (!owner || !release) return false;
+#ifdef HAVE_RWEBP
+   if (type == IMAGE_TYPE_WEBP)
+   {
+      void *pixels = rwebp_anim_stream_take_pixels((rwebp_anim_stream_t*)stream);
+      if (!pixels) return false;
+      *owner = pixels;
+      *release = free;
+      return true;
+   }
+#endif
+   return false;
+}
+
+bool image_transfer_anim_stream_retain_planar(const void *stream,
+      enum image_type_enum type, void **owner, void (**release)(void*))
+{
+   (void)stream; (void)type; (void)owner; (void)release;
+#ifdef HAVE_RWEBM
+   if (type == IMAGE_TYPE_WEBM)
+      return rwebm_video_stream_retain_planar(
+            (const rwebm_video_stream_t*)stream, owner, release);
+#endif
+#ifdef HAVE_RMP4
+   if (type == IMAGE_TYPE_MP4)
+      return rmp4_video_stream_retain_planar(
+            (const rmp4_video_stream_t*)stream, owner, release);
+#endif
    return false;
 }
 

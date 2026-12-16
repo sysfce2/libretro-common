@@ -97,19 +97,12 @@ size_t strftime_am_pm(char *s, size_t len, const char* format,
 
 #if defined(_WIN32) && !defined(_XBOX) && !defined(UNICODE)
    /* Only Windows writes the local codepage; an ASCII result is
-    * already UTF-8 */
+    * already UTF-8, any other converts in place */
    for (i = 0; i < _len; i++)
       if ((unsigned char)s[i] >= 0x80)
          break;
-   if (i < _len)
-   {
-      char local[256];
-      if (strlcpy(local, s, sizeof(local)) < sizeof(local)
-            && local_to_utf8_string(local, s, len) && *s)
-         _len = strlen(s);
-      else
-         _len = strlcpy(s, local, len);
-   }
+   if (i < _len && local_to_utf8_string(s, s, len))
+      _len = strlen(s);
 #endif
    return _len;
 }
@@ -321,7 +314,11 @@ char *path_remove_extension(char *s)
  **/
 bool path_is_compressed_file(const char *path)
 {
-   const char *ext = path_get_extension(path);
+   return path_extension_is_compressed(path_get_extension(path));
+}
+
+bool path_extension_is_compressed(const char *ext)
+{
    if (!ext)
       return false;
    switch (tolower((unsigned char)ext[0]))
@@ -977,18 +974,23 @@ bool path_is_absolute(const char *path)
  * not fit or a ".." would climb above the root. */
 char *path_resolve_lexical(char *s, size_t len)
 {
-   char tmp[PATH_MAX_LENGTH];
+   /* on the heap: a path is more than a thread's stack on the small
+    * targets can spare */
+   char *tmp;
+   char *ret = NULL;
    size_t t;
    char *p;
    const char *next;
    const char *buf_end;
+   if (!(tmp = (char*)malloc(PATH_MAX_LENGTH)))
+      return NULL;
    t       = 0;
    if (!path_is_absolute(s))
    {
       size_t _len;
       size_t s_len;
       if (!getcwd(tmp, PATH_MAX_LENGTH - 1))
-         return NULL;
+         goto end;
       _len  = strlen(tmp);
       t    += _len;
       if (tmp[_len - 1] != '/')
@@ -997,11 +999,12 @@ char *path_resolve_lexical(char *s, size_t len)
       {
          tmp[t] = '\0';
          strlcpy(s, tmp, len);
-         return s;
+         ret = s;
+         goto end;
       }
       s_len = strlen(s);
       if (t + s_len >= PATH_MAX_LENGTH)
-         return NULL;
+         goto end;
       buf_end = s + s_len;
       p = s;
    }
@@ -1011,7 +1014,7 @@ char *path_resolve_lexical(char *s, size_t len)
       for (p = s; *p == '/' && t < PATH_MAX_LENGTH - 1; p++)
          tmp[t++] = '/';
       if (*p == '/')           /* still more slashes -> input too long */
-         return NULL;
+         goto end;
       buf_end = p + strlen(p);
    }
    do
@@ -1022,7 +1025,7 @@ char *path_resolve_lexical(char *s, size_t len)
       {
          p = (char *)next + 1;
          if (t == 1 || tmp[t - 2] == '/')
-            return NULL;
+            goto end;
          t -= 2;
          while (tmp[t] != '/')
             t--;
@@ -1035,14 +1038,17 @@ char *path_resolve_lexical(char *s, size_t len)
       else
       {
          if (t + (next - p) + 1 > PATH_MAX_LENGTH - 1)
-            return NULL;
+            goto end;
          while (p <= next)
             tmp[t++] = *p++;
       }
    } while (next < buf_end);
    tmp[t] = '\0';
    strlcpy(s, tmp, len);
-   return s;
+   ret = s;
+end:
+   free(tmp);
+   return ret;
 }
 #endif
 
@@ -1658,6 +1664,10 @@ size_t fill_pathname_application_path(char *s, size_t len)
             if (realpath(s, resolved_bundle_dir_buf))
             {
                size_t _len = strlcpy(s, resolved_bundle_dir_buf, len - 1);
+               /* strlcpy() returns the path's own length: cap it where
+                * the copy stopped, so the '/' lands inside @s */
+               if (_len > len - 2)
+                  _len = len - 2;
                s[  _len]   = '/';
                s[++_len]   = '\0';
                rv          = _len;
